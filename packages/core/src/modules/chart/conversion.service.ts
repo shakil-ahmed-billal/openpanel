@@ -1,4 +1,5 @@
 import { type SqlFragment, sql } from '@openpanel/db/src/clickhouse/sql';
+import { sum } from '@openpanel/shared';
 import { omit } from 'ramda';
 import type { ServiceDeps, Services } from '../../services';
 import { expandCustomEvents } from '../custom-event/custom-event.service';
@@ -110,7 +111,8 @@ function stepWhere(
   return joinFilterClauses(firstTime ? { ...filters, firstTime } : filters);
 }
 
-export async function getConversion(
+/** The series within the limit, and the totals of every series before it. */
+export async function readConversion(
   deps: ServiceDeps,
   {
     projectId,
@@ -214,7 +216,26 @@ export async function getConversion(
     timezone
   );
 
-  return toSeries(results, knownBreakdowns, limit).map((serie, serieIndex) => ({
+  return {
+    series: toSeries(results, knownBreakdowns, limit),
+    totals: {
+      total: sum(results.map((row) => row.total_first)),
+      conversions: sum(results.map((row) => row.conversions)),
+    },
+  };
+}
+
+export async function getConversion(
+  deps: ServiceDeps,
+  input: ConversionChartInput
+) {
+  const { series } = await readConversion(deps, input);
+  return withPointContext(series);
+}
+
+/** Adds to each point its place in the chart and the series it belongs to. */
+export function withPointContext(series: ConversionSerie[]) {
+  return series.map((serie, serieIndex) => ({
     ...serie,
     data: serie.data.map((point, index) => ({
       ...point,
@@ -239,7 +260,7 @@ function toSeries(
   data: ConversionRow[],
   breakdowns: { name: string }[] = [],
   limit: number | undefined = undefined
-) {
+): ConversionSerie[] {
   if (breakdowns.length === 0) {
     return [
       {
@@ -252,14 +273,15 @@ function toSeries(
 
   const series = data.reduce(
     (acc, row) => {
-      if (limit && Object.keys(acc).length >= limit) {
-        return acc;
-      }
-
       const key =
         breakdowns.map((_, index) => row[`b_${index}`]).join('|') ||
         NOT_SET_VALUE;
       if (!acc[key]) {
+        // Rows are ordered by day, so the limit may only reject new series:
+        // later rows of a kept series are its later days.
+        if (limit && Object.keys(acc).length >= limit) {
+          return acc;
+        }
         acc[key] = {
           id: key,
           breakdowns: breakdowns.map(

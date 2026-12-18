@@ -49,6 +49,7 @@ import type {
   IncomingEventPayload,
   IncomingEventProducer,
 } from './src/incoming-event';
+import { sanitizeTrackedProperties } from './src/tracked-url';
 
 export type { IngestHeaders } from '../../shared/headers';
 export type { BotMatch } from './src/bots/detect';
@@ -277,6 +278,17 @@ async function buildContext(
       : request.clientIp;
   const ua = headerValue(request.headers, 'user-agent') ?? FALLBACK_USER_AGENT;
 
+  const properties =
+    request.body.type === 'track' ||
+    request.body.type === 'identify' ||
+    request.body.type === 'ai'
+      ? request.body.payload.properties
+      : undefined;
+  const skipGeolocation = properties?.__geo === false;
+  if (properties) {
+    delete properties.__geo;
+  }
+
   const headers = getStringHeaders(request.headers);
   const identity = getIdentity(request.body);
   const profileId = identity?.profileId;
@@ -287,11 +299,17 @@ async function buildContext(
 
   const overrideDeviceId = getOverrideDeviceId(request.body);
 
-  // Get geo location (needed for track and identify) + ASN (bot detection).
-  // Both hit the same MaxMind readers keyed on the same IP and are cached, so
-  // resolving them together adds no meaningful latency.
+  // Skipping location must not change the IP used for identity or bot detection.
   const [geo, asnInfo, salts] = await Promise.all([
-    getGeoLocation(ip),
+    skipGeolocation
+      ? {
+          country: undefined,
+          city: undefined,
+          region: undefined,
+          longitude: undefined,
+          latitude: undefined,
+        }
+      : getGeoLocation(ip),
     getAsnInfo(ip),
     getSalts(deps),
   ]);
@@ -347,6 +365,10 @@ async function handleTrack(
     clientSecretAuth: context.clientSecretAuth,
     isServer: uaInfo.isServer,
   });
+  payload.properties = sanitizeTrackedProperties(
+    payload.name,
+    payload.properties
+  );
   const groupId = uaInfo.isServer
     ? payload.profileId
       ? `${projectId}:${payload.profileId}`
@@ -757,12 +779,15 @@ export async function ingestLegacyEvent(
   // Mark (never block) likely bot traffic with __bot / __bot_reasons props.
   // This deprecated route has no body schema, so body can be null/undefined.
   if (request.body) {
-    request.body.properties = applyBotSuspicion(request.body.properties, {
-      asnInfo,
-      headers: request.headers,
-      clientSecretAuth: request.clientSecretAuth,
-      isServer: uaInfo.isServer,
-    });
+    request.body.properties = sanitizeTrackedProperties(
+      name,
+      applyBotSuspicion(request.body.properties, {
+        asnInfo,
+        headers: request.headers,
+        clientSecretAuth: request.clientSecretAuth,
+        isServer: uaInfo.isServer,
+      })
+    );
   }
 
   const groupId = uaInfo.isServer
